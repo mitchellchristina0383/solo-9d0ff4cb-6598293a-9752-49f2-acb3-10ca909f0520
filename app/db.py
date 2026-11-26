@@ -229,6 +229,26 @@ class Store:
             ).fetchall()
         return [r["job_id"] for r in rows]
 
+    def registering_jobs(self) -> list[str]:
+        """Tickets whose row exists but whose registration never finished.
+
+        Such tickets must not be auto-run: object/rule rows may still be
+        missing. A resubmission with the original ticket number repairs them.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT job_id FROM jobs WHERE status='registering' ORDER BY created_at"
+            ).fetchall()
+        return [r["job_id"] for r in rows]
+
+    def set_request_hash(self, job_id: str, request_hash: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE jobs SET request_hash=?, updated_at=? WHERE job_id=?",
+                (request_hash, utcnow_iso(), job_id),
+            )
+            self._conn.commit()
+
     # ---------------- objects ----------------
 
     def insert_object(
@@ -319,6 +339,15 @@ class Store:
                 (job_id, match_key, max(1, int(lose_times))),
             )
             self._conn.commit()
+
+    def list_fault_rules(self, job_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT job_id, match_key, lose_times, hit_count "
+                "FROM fault_rules WHERE job_id=? ORDER BY match_key",
+                (job_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def consume_fault(self, job_id: str, match_key: str) -> bool:
         """Return True if this call must lose its receipt.

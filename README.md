@@ -94,10 +94,10 @@ curl -s -X POST localhost:8000/api/restore-jobs \
 
 | 方法 & 路径 | 作用 |
 | --- | --- |
-| `POST /api/restore-jobs` | 提交恢复单（可自带 `job_id` 单号；同单同体重放等同重试，异重体 409） |
-| `GET /api/restore-jobs` | 单号列表 + 状态计数 |
-| `GET /api/restore-jobs/{job_id}` | **按单号查各对象状态、属主键、新 UID、尝试次数、说明** |
-| `POST /api/restore-jobs/{job_id}/retry` | 重试/继续原单（幂等对账） |
+| `POST /api/restore-jobs` | 提交恢复单（可自带 `job_id`；**对象与故障规则全部登记完才可查/可执行**；同单同体并发/重放拿到同一张完整单并等同重试，异重体 409；登记中断或旧版残单可用原号重交补齐） |
+| `GET /api/restore-jobs` | 单号列表 + 状态计数（未登记完成的单不显示） |
+| `GET /api/restore-jobs/{job_id}` | **按单号查各对象状态、属主键、新 UID、尝试次数、说明**（登记中返回 404） |
+| `POST /api/restore-jobs/{job_id}/retry` | 重试/继续原单（幂等对账；登记未完成返回 409，需用原请求重交补齐） |
 | `POST /api/restore` | 宽松入口：单个 K8s 对象 / 对象数组 / `v1/List` / 标准信封 |
 | `GET /api/target/objects?namespace=` | 查看模拟目标中的对象（含完整 manifest、新 UID、来源标记） |
 | `POST /api/target/objects` | 向模拟目标种入“外来对象”，用于撞名实验 |
@@ -194,49 +194,132 @@ pending` 就判 `incomplete`，提示重试；全部确认后，按是否存在�
 
 ### 重启与并发
 
+- **登记闸门**：新单先以内部状态 `registering` 建行，再依次写全部对象行与
+  丢回执规则，最后才置为 `pending`/执行。`registering` 的单对
+  `GET /api/restore-jobs[/{id}]` 不可见（404/不列出），`retry` 返回 409，
+  因此任何一轮恢复都不可能只看到半截对象集、更不可能把“只有属主”的单误判
+  为 `completed`。
+- **同号争用**：每个单号一把可重入进程内锁，把“查重 → 登记/补齐 → 首轮
+  恢复”串行化。同号并发同体：恰好一个 `201`，其余 `200`，大家拿到的是同一
+  张完整单（对象集合/UID 一致，目标侧不产生重复对象）；内容冲突（规范
+  `request_hash` 不一致，或旧版无哈希残单出现请求里没有的已存对象键）
+  一律 `409`。
+- **登记中断 / 旧版残单**：进程在登记途中被杀，会留下 `registering` 单和
+  部分已提交的对象/规则行；启动时只记录告警、**不**自动执行它。用原单号
+  重交原请求即可：先按请求拓扑把缺失对象行和缺失故障规则补齐（已存在的
+  对象行原样保留——状态、`target_uid`、`attempts` 都不动；已存在的规则只
+  upsert `lose_times`，`hit_count` 已用次数保留），随后在同一把锁内继续
+  幂等恢复。旧版本“属主先于子资源写入、被并发 retry 提前判完成”的残单
+  （常见为只有属主行且状态已是 `completed/running`）同样如此补齐。
 - 每次状态推进都立即提交 SQLite；`docker compose restart` / 进程被杀后，
-  `GET` 单号仍可查全部状态和 UID，`retry` 继续即可。
-- 启动时把遗留在 `running` 的工单当作“中断于半程”，用后台线程自动跑一轮
-  幂等对账（e2e 中用“手动把单子置 running 再重启”验证了自动续跑）。
-- 单工单一把进程内非阻塞锁，重复点 retry 不会并发执行，正在跑时返回 409。
+  `GET` 单号仍可查全部已登记状态和 UID，`retry` 继续即可。
+- 启动时把遗留在 `running`（对象已登记完整、中断于恢复 pass）的工单当作
+  “中断于半程”，用后台线程自动跑一轮幂等对账（e2e 中用“手动把单子置
+  running 再重启”验证了自动续跑）。
+- 重复点 retry 不会并发执行：锁被登记/恢复线程持有时立即返回 409。
 
 ---
 
-## 5. 实测结果
+## 5. 本次修复与实测结果
 
-本环境没有 Docker daemon / docker CLI，因此 Compose 文件只做了 YAML 解析
-校验，**镜像构建和 `docker compose up` 需在有 Docker 的环境执行**；应用本身
-已用等价的本地 uvicorn + 同一个 SQLite 卷完整实测：
+### 5.1 问题根因
 
-- `python -m pytest tests/ -q`：**18 passed**
-  - 正常三层属主链与新 UID/ownerRef 改写；
-  - 丢回执 → 重试 `adopted`、不重复创建、子资源拿到新属主 UID；
-  - 同单重放幂等；外来同名冲突 + 三级子树跳过 + 独立分支成功；
-  - 多属主 / 环 / 命名空间不一致 / 重名 400；异重体同单号 409；
-  - 跨“进程”（新建 app/同 DB 文件）状态与 UID 存活、retry 续跑；
-  - 启动自动恢复 stale `running` 单；宽松 `/api/restore` 入口。
-- `python scripts/e2e_check.py`：真实启动两次 uvicorn（中间 SIGTERM +
-  改写一单为 `running` 模拟中途被杀），**全部断言 PASS**，覆盖
-  `/docs` 可访问、丢回执、撞名、重启后查询/续跑/自动恢复。
+1. **还在登记就能被重试 / 只恢复属主却显示完成**：旧 `open_job` 一上来就把
+   工单以 `running` 提交，随后才逐行插入对象（每行独立 commit），而登记过程
+   不持工单锁。并发的 `retry`/启动续跑会在只看得到“属主前缀”时执行
+   `_run_job`；该轮 pass 的结束判定只统计**当前查得到的行**，于是属主成功后
+   没有未完成对象，工单被置成 `completed`，后插入的子资源行永远等不到下一轮。
+2. **重启后重交补不上子资源**：重交同号请求时旧代码只比对
+   `request_hash`，一致就直接 `try_run_job`，**从不补插缺失的 objects /
+   fault_rules 行**；旧版半写单里根本没有子资源行，拓扑里也就没有它们。
+3. **同号并发首单 500**：两个线程都读到“单号不存在”后各自 `INSERT jobs`，
+   输家撞 `UNIQUE constraint failed: jobs.job_id`，异常未被转换。
 
----
+### 5.2 修改内容（`/api/restore-jobs` 与 `/api/restore` 共用 `open_job`，同时生效）
+
+- `app/config.py`：新增内部工单状态 `registering`。
+- `app/service.py`：
+  - 新单先建 `registering` 行，写完所有对象与故障规则后才翻 `pending`；
+    `job_view`/列表隐藏 `registering`（GET 详情 → 404）。
+  - 每个单号一把 `RLock`（`restore._job_lock`），覆盖“查重 → 建单/补齐 →
+    首轮恢复”；同号提交被线性化，同体收敛、异体 409，`sqlite3.IntegrityError`
+    作为多进程兜底。
+  - 新增残单修复：同号重交时计算请求计划与已存对象键的差集，**只插入缺失
+    行**，随后对全部故障规则做 upsert（保留 `hit_count`），翻状态后再执行
+    `try_run_job`——先补齐、后恢复。对旧版 `NULL`/非规范 hash 的残单，以
+    “已存对象键必须都在新请求中”做兼容性判定并回填规范 hash。
+  - 故障规则入参校验抽成 `resolve_faults`，`/api/restore` 的松散 faults 也
+    不会再因类型错误变成 500。
+- `app/restore.py`：工单锁改为可重入 `RLock`；`try_run_job`/`_run_job` 遇到
+  `registering` 直接拒绝/返回，杜绝半截计划。
+- `app/main.py`：`retry` 对 `registering` 单返回 **409** 并提示“用原请求重交
+  补齐”；启动时列出 `registering` 单但不自动执行；`/api/restore` 用
+  `run_in_threadpool(open_job, …)` 把阻塞式 SQLite/锁/恢复 pass 移出事件循环。
+- `app/db.py`：新增 `registering_jobs()`、`set_request_hash()`、
+  `list_fault_rules()`（原有 `add_fault_rule` 的 upsert 本就不清 `hit_count`）。
+- `tests/test_registration_repair.py`：新增 8 个回归用例（见下）。
+
+**保留项的保证**：修复路径不 UPDATE/DELETE 任何已存在的 `objects` 行，因此
+其 `status/target_uid/attempts` 原样保留；目标集群对象只通过既有对账逻辑
+“认回（adopt）”，UID 不变、不重复 create；`fault_rules.hit_count` 不重置。
+
+### 5.3 自测与实测
+
+本沙箱**没有 docker CLI / daemon**（也无 root、`newuidmap`、slirp 等 rootless
+条件），因此未能字面执行 `docker compose up --build`；`docker-compose.yml`
+已通过 YAML 解析核对（构建 `.`、端口 `8000:8000`、`/data/restore.db` 命名卷
+均不变），并用与 `Dockerfile` 完全相同的运行时依赖集
+（`pip install -r requirements.txt`）+ 镜像启动命令
+`uvicorn app.main:app --host 0.0.0.0 --port 8000` 做了等价真机验证。有 Docker
+的机器上按第 1 节 `docker compose up --build` 即可，无需为本次修复改
+Dockerfile/Compose。
+
+- `python -m pytest tests/ -q`：**27 passed**（原 18 个全部仍通过 + 新增 9 个）。
+  新增覆盖：登记对象行期间 GET 404 / retry 409 / 目标侧零写入；故障规则未登
+  记完同样不可查/不可执行；8 线程同号同体并发（恰好一个 201、其余 200、人人
+  拿到 3 对象完整单）；同号异体并发全部正确 409；登记中途抛错 → 新 app 同库
+  “重启” → `registering` 不被启动续跑 → 原号重交补齐并完成；旧版“仅属主行 +
+  completed + attempts=9 + 目标 UID + 规则 hit_count=2”残单在规范/NULL 两种
+  hash 下均补齐子资源且保留 UID/attempts/hit_count；仅 manifest 注解带来源的
+  旧目标行也能认回；残单交异体仍 409 且不动旧行。线程用例连续重复 5 轮无抖动。
+- `python scripts/e2e_check.py`（真实启动两次 uvicorn，中间 SIGTERM + 改单为
+  `running` 模拟被杀）：**ALL E2E CHECKS PASSED**，丢回执/认回/撞名/重启查询/
+  pending 续跑/stale running 自动恢复全绿。
+- 另写并跑了一个真机 HTTP 混沌脚本（8 并发同号、同号同体/异体争用、
+  2.5s 的 POST×2 + retry + GET 交错 hammer、重启后 `registering` 残单与旧版
+  owner-only 残单补齐）：**ALL CHAOS CHECKS PASSED**；hammer 期间从未观察到
+  “`completed` 但对象不足 3 个”。
+- 随机服务级压测（10 线程 × 每线程 60 轮提交/重试 6 个单号）：无
+  partial-completed 违例，每单恰 2 行、目标对象数与各单前缀一一对应。
+- 在 `localhost:8000/docs` 同源接口上用仓库示例手工走查：
+  `restore-demo-0001` 首交 `incomplete`（RS `receipt_lost`、Pod
+  `waiting_owner`）→ retry `completed`（RS `adopted` 且 `attempts=1`，Pod
+  ownerRef 指向新 RS UID）→ GET 查单/列表正确；同号异体 `409`、同体回放
+  `200`；`/api/restore` 吃 `v1/List`；collision 示例计数
+  `{conflict:1, skipped_conflict:1, created:1}`。`/docs` 返回 200。
 
 ## 6. 余项与已知边界
 
-1. **未在本沙箱实跑 Docker**：无 docker 可执行文件/守护进程；`Dockerfile`
-   与 `docker-compose.yml` 按标准 python:3.11-slim + 命名卷编写并通过 YAML
-   校验，首次在有 Docker 的机器上 `--build` 即会联网装锁定版本依赖。
-2. **单副本假设**：SQLite + 进程内工单锁只支持一个 uvicorn worker/副本
-   （Compose 未开多副本）。水平扩展需换 Postgres/etcd 并加工单租约。
-3. **目标是本地模拟器**，不是真正的 Kubernetes。接真集群时新增一个
-   `KubeTarget`（create/get，正确处理 409 与 timeout/unknown 两类错误）
-   即可，编排与状态机不用改；“丢回执”对应真实的超时/连接重置后对账。
-4. **命名空间范围**：按需求只处理同一命名空间对象；`Namespace`、CRD、
+1. **未在本沙箱实跑 Docker Compose**：无 docker 可执行文件/守护进程/rootless
+   依赖；已用同一套锁定依赖、同一条 uvicorn 命令和同一个 SQLite 卷语义完成
+   真机 HTTP + SIGTERM 重启验证，并校验了 Compose YAML。首次在有 Docker 的
+   机器上 `docker compose up --build` 即会联网装锁定版本依赖。
+2. **登记闸门是单副本/单进程内保证**：同号争用锁是进程内 `RLock`，SQLite 连接
+   也是单连接；Compose 维持 1 worker/副本。多副本水平扩展需换 Postgres/etcd
+   并加工单号唯一约束 + 工单租约（`jobs.job_id PRIMARY KEY` 与
+   `(job_id,object_key)` 主键已经能在 DB 层兜底重复行）。
+3. **登记中断后不自动补登记**：缺失对象的 manifest 无法从库中重建，因此启动
+   只告警，必须由客户端用原请求、原单号重交（需求指定的恢复方式）；`running`
+   状态（登记完整、恢复途中被杀）仍会启动自动续跑。
+4. **目标是本地模拟器**，不是真正的 Kubernetes。接真集群时新增一个
+   `KubeTarget`（create/get，正确处理 409 与 timeout/unknown 两类错误）即可，
+   编排与状态机不用改；“丢回执”对应真实的超时/连接重置后对账。
+5. **命名空间范围**：按需求只处理同一命名空间对象；`Namespace`、CRD、
    ClusterRole 等集群级资源没有做作用域特判。
-5. **配置保留策略偏宽**：当前除服务端元数据外原样保留（含 `status`、
+6. **配置保留策略偏宽**：当前除服务端元数据外原样保留（含 `status`、
    `spec` 中可能不可变/依赖环境的字段）。生产恢复工具通常还要处理
    `status` 子资源、不可变字段清洗、StorageClass/PV 重绑定、webhook/
    CRD/接受顺序、镜像与密钥等。
-6. **无鉴权/TLS**，CORS `*`，仅适合内网演示；故障注入接口也未加保护。
-7. 故障规则按单号持久化计数（`lose_receipt_times`），目前只能在提交时声明，
+7. **无鉴权/TLS**，CORS `*`，仅适合内网演示；故障注入接口也未加保护。
+8. 故障规则按单号持久化计数（`lose_receipt_times`），目前只能在提交时声明，
    尚未提供运行时修改/全局 chaos 开关接口。

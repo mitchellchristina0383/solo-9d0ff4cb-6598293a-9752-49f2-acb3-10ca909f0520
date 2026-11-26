@@ -26,6 +26,7 @@ CONFIRMED_STATUSES = {ST_CREATED, ST_ADOPTED}
 CONFLICT_BAD_STATUSES = {ST_CONFLICT, ST_SKIPPED_CONFLICT}
 
 # Job statuses
+JOB_REGISTERING = "registering"  # internal: objects/fault rules still being written
 JOB_PENDING = "pending"
 JOB_RUNNING = "running"
 JOB_COMPLETED = "completed"

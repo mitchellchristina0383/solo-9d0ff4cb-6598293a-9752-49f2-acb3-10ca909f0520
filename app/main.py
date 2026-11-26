@@ -14,9 +14,10 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.concurrency import run_in_threadpool
 
 from . import __version__
-from .config import default_db_path
+from .config import JOB_REGISTERING, default_db_path
 from .db import Store
 from .restore import JobValidationError, try_run_job
 from .schemas import (
@@ -53,6 +54,16 @@ def create_app(db_path: str | None = None, *, resume_stale: bool = True) -> Fast
                     target=try_run_job, args=(store, target, job_id), daemon=True
                 )
                 t.start()
+        # Tickets killed mid-registration stay 'registering' on purpose: their
+        # object/rule rows may be missing, so they must not be auto-run. The
+        # client resubmits the original request with the same ticket number and
+        # open_job repairs them before running.
+        for job_id in store.registering_jobs():
+            logger.warning(
+                "ticket %s has an incomplete registration; resubmit the "
+                "original request with the same ticket number to repair it",
+                job_id,
+            )
         try:
             yield
         finally:
@@ -156,12 +167,30 @@ def create_app(db_path: str | None = None, *, resume_stale: bool = True) -> Fast
     def retry_restore_job(job_id: str) -> dict[str, Any]:
         store: Store = app.state.store
         target: SimulatedTarget = app.state.target
-        if store.get_job(job_id) is None:
+        job = store.get_job(job_id)
+        if job is None:
             raise HTTPException(status_code=404, detail={"message": f"unknown ticket {job_id}"})
+        if job.get("status") == JOB_REGISTERING:
+            # Registration never finished (in-flight submit or a process killed
+            # mid-registration). Retry cannot reconstruct missing manifests;
+            # the original request must be resubmitted with this ticket number.
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "message": (
+                        f"ticket {job_id} registration is incomplete; resubmit "
+                        "the original request to finish registering objects and "
+                        "fault rules before retrying"
+                    )
+                },
+            )
         ran = try_run_job(store, target, job_id)
         if not ran:
             raise HTTPException(status_code=409, detail={"message": f"ticket {job_id} is already being processed"})
-        return job_view(store, job_id)  # type: ignore[return-value]
+        view = job_view(store, job_id)
+        if view is None:
+            raise HTTPException(status_code=404, detail={"message": f"unknown ticket {job_id}"})
+        return view
 
     # ---------------- lenient single endpoint for raw K8s JSON ----------------
 
@@ -210,7 +239,9 @@ def create_app(db_path: str | None = None, *, resume_stale: bool = True) -> Fast
         store: Store = app.state.store
         target: SimulatedTarget = app.state.target
         try:
-            view, _ = open_job(store, target, **kwargs)
+            # open_job takes per-ticket locks and does blocking SQLite I/O and
+            # the restore pass; keep it off the event-loop thread.
+            view, _ = await run_in_threadpool(open_job, store, target, **kwargs)
         except JobValidationError as exc:
             raise HTTPException(status_code=400, detail={"message": "invalid backup package", "issues": exc.issues})
         except ValueError as exc:

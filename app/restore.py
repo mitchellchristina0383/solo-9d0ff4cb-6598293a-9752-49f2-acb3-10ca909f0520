@@ -25,7 +25,10 @@ from .config import (
     JOB_COMPLETED,
     JOB_COMPLETED_CONFLICTS,
     JOB_INCOMPLETE,
+    JOB_REGISTERING,
     JOB_RUNNING,
+    PROVENANCE_JOB,
+    PROVENANCE_KEY,
     ST_ADOPTED,
     ST_CONFLICT,
     ST_CREATED,
@@ -281,24 +284,39 @@ def request_hash(
 # --------------------------------------------------------------------------- #
 
 _locks_guard = threading.Lock()
-_job_locks: dict[str, threading.Lock] = {}
+_job_locks: dict[str, threading.RLock] = {}
 
 
-def _job_lock(job_id: str) -> threading.Lock:
+def _job_lock(job_id: str) -> threading.RLock:
+    """Per-ticket serialization lock.
+
+    It is re-entrant so ``open_job`` can hold it across registration *and*
+    the first run, with ``try_run_job`` re-acquiring it on the same thread.
+    Any other submit/retry thread gets an immediate "busy" instead of running
+    against a half-registered ticket.
+    """
     with _locks_guard:
         lock = _job_locks.get(job_id)
         if lock is None:
-            lock = threading.Lock()
+            lock = threading.RLock()
             _job_locks[job_id] = lock
         return lock
 
 
 def try_run_job(store: Store, target: SimulatedTarget, job_id: str) -> bool:
-    """Run one reconciliation pass. Returns False if the job is already running."""
+    """Run one reconciliation pass.
+
+    Returns ``False`` when another thread is already registering/running the
+    ticket or when its registration is still incomplete (an interrupted
+    registration must be repaired by resubmitting the original request).
+    """
     lock = _job_lock(job_id)
     if not lock.acquire(blocking=False):
         return False
     try:
+        job = store.get_job(job_id)
+        if job is None or job.get("status") == JOB_REGISTERING:
+            return False
         _run_job(store, target, job_id)
     finally:
         lock.release()
@@ -308,6 +326,9 @@ def try_run_job(store: Store, target: SimulatedTarget, job_id: str) -> bool:
 def _run_job(store: Store, target: SimulatedTarget, job_id: str) -> None:
     job = store.get_job(job_id)
     if job is None:
+        return
+    if job.get("status") == JOB_REGISTERING:
+        # Defensive gate: never plan from a partial object set.
         return
     store.set_job_status(job_id, JOB_RUNNING)
 
@@ -383,9 +404,24 @@ def _set_state(
 def _provenance_is_ours(existing: dict[str, Any], job_id: str, key: str) -> bool:
     pjob = existing.get("provenance_job")
     pkey = existing.get("provenance_key")
-    if pjob != job_id:
+    if pjob is not None:
+        if pjob != job_id:
+            return False
+        return pkey is None or pkey == key
+
+    # Fallback for legacy/raw rows that only carry the stamp inside the
+    # manifest annotations instead of the indexed provenance columns.
+    manifest = existing.get("manifest")
+    if isinstance(manifest, str):
+        try:
+            manifest = json.loads(manifest)
+        except (TypeError, ValueError):
+            manifest = None
+    annotations = ((manifest or {}).get("metadata") or {}).get("annotations") or {}
+    if annotations.get(PROVENANCE_JOB) != job_id:
         return False
-    return pkey is None or pkey == key
+    stamped_key = annotations.get(PROVENANCE_KEY)
+    return stamped_key is None or stamped_key == key
 
 
 def _process_one(
